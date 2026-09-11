@@ -55,9 +55,13 @@ runs:
         # upgraded. The caller has already refreshed the package databases and
         # the keyring to get git in for the checkout.
         pacman -Su --noconfirm
+        # ninja: the internal harfbuzz, cairo and pixman are built with meson,
+        # and configure refuses to run without ninja on the path. meson itself
+        # falls back to the copy the engine builds.
         # shellcheck disable=SC2086
         pacman -S --noconfirm --needed \
           base-devel git autoconf automake libtool pkgconf ccache cmake nasm \
+          ninja \
           gperf bison flex zip unzip wget curl gettext krb5 file \
           python python-lxml python-polib rsync cppunit \
           cups fontconfig libcap pam libpng nss nspr zstd zlib expat \

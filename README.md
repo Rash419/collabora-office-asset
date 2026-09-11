@@ -1,4 +1,4 @@
-# collabora-core-assets
+# collabora-office-asset
 
 Pre-built Collabora Office assets for the
 [collabora-office](https://aur.archlinux.org/packages/collabora-office) AUR
@@ -108,7 +108,7 @@ instance after a Qt update, run the workflow with **force** set.
 Point `source=()` at the desktop tarball from a release of this repo:
 
 ```bash
-source=("collabora-office-<tag>-x86_64.tar.zst::https://github.com/Rash419/collabora-core-assets/releases/download/<tag>/collabora-office-<tag>-x86_64.tar.zst")
+source=("collabora-office-<tag>-x86_64.tar.zst::https://github.com/Rash419/collabora-office-asset/releases/download/<tag>/collabora-office-<tag>-x86_64.tar.zst")
 
 package() {
     cp -a "$srcdir/usr" "$pkgdir/"
