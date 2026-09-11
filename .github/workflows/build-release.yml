@@ -1,0 +1,490 @@
+name: Build Release Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: 'Monorepo tag to build (e.g. cp-26.04.3-3). Leave empty to take the newest tag on the release branch.'
+        required: false
+        default: ''
+        type: string
+      force:
+        description: 'Build even when the release already carries a desktop tarball.'
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    # Daily at 02:00 UTC
+    - cron: '0 2 * * *'
+
+permissions:
+  contents: read
+
+# Never cancel a running build; the engine build takes hours.
+concurrency:
+  group: build-release
+  cancel-in-progress: false
+
+env:
+  MONOREPO_URL: https://gerrit.collaboraoffice.com/online
+  # The 26.04 release branch. Both the engine and the app are built from it:
+  # the engine is the engine/ subtree of this same branch.
+  RELEASE_BRANCH: distro/collabora/co-26.04
+  # Read-only mirror of the monorepo on GitHub. It serves the clone, and it
+  # answers which tags the release branch contains. Gerrit stays the authority
+  # on which commit a tag is.
+  MIRROR_REPO: CollaboraOnline/online.mirror
+  MIRROR_URL: https://github.com/CollaboraOnline/online.mirror
+
+jobs:
+  resolve-tag:
+    name: Resolve source tag
+    runs-on: ubuntu-24.04
+    outputs:
+      source_tag: ${{ steps.resolve.outputs.source_tag }}
+      source_commit: ${{ steps.resolve.outputs.source_commit }}
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Resolve source tag
+        id: resolve
+        env:
+          INPUT_SOURCE_TAG: ${{ inputs.source_tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Which commit a tag is comes from Gerrit either way, so that the
+          # clone can be checked against it.
+          gerrit_commit() {
+            # The pattern needs the trailing star: given an exact ref name,
+            # ls-remote leaves out the ^{} line that carries the commit an
+            # annotated tag points at, and reports only the tag object.
+            git ls-remote --tags "$MONOREPO_URL" "refs/tags/$1*" > refs.txt
+            awk -v t="refs/tags/$1^{}" '$2==t {print $1}' refs.txt > c.txt
+            test -s c.txt || awk -v t="refs/tags/$1" '$2==t {print $1}' refs.txt > c.txt
+            cat c.txt
+          }
+
+          if [ -n "$INPUT_SOURCE_TAG" ]; then
+            echo "Building the tag that was asked for: $INPUT_SOURCE_TAG"
+            COMMIT=$(gerrit_commit "$INPUT_SOURCE_TAG")
+            if [ -z "$COMMIT" ]; then
+              echo "::error::Gerrit has no tag $INPUT_SOURCE_TAG"
+              exit 1
+            fi
+            echo "source_tag=$INPUT_SOURCE_TAG" >> "$GITHUB_OUTPUT"
+            echo "source_commit=$COMMIT" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Not every cp-26.04 tag is on the release branch: cp-26.04.1-4 and
+          # the whole cp-26.04.2 series sit outside it. So take the newest tag
+          # the branch actually contains, which needs the commit graph and not
+          # just the tag list. Gerrit serves the tag names, but a filtered
+          # fetch of the graph from it runs for many minutes, so the graph
+          # question goes to the GitHub mirror, which answers it in one request
+          # per tag. The mirror can only lag, and a branch moves forward, so a
+          # tag the mirror calls an ancestor is an ancestor on Gerrit too. A
+          # lagging mirror can delay a release by a day, never point at the
+          # wrong commit.
+          BRANCH_PATH=$(printf '%s' "$RELEASE_BRANCH" | sed 's|/|%2F|g')
+
+          # Tag name and the commit it points at, newest version first.
+          git ls-remote --tags --sort=-v:refname "$MONOREPO_URL" \
+            'refs/tags/cp-26.04*' \
+            | sed -n 's|^\([0-9a-f]*\)\trefs/tags/\(cp-26\.04[^^]*\)\^{}$|\2 \1|p' \
+            > tags.txt
+          if [ ! -s tags.txt ]; then
+            echo "::error::Gerrit returned no cp-26.04 tags"
+            exit 1
+          fi
+          echo "Newest cp-26.04 tags on Gerrit:"
+          head -5 tags.txt
+
+          compare() {
+            curl -fsS -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$MIRROR_REPO/compare/$BRANCH_PATH...$1" \
+            || curl -fsS \
+              "https://api.github.com/repos/$MIRROR_REPO/compare/$BRANCH_PATH...$1"
+          }
+
+          SOURCE_TAG=
+          # 12 is well past the point where a tag that old would still be the
+          # newest one on the branch.
+          while read -r tag commit; do
+            body=$(compare "$tag" 2>/dev/null) || true
+            status=$(printf '%s' "$body" | python3 -c \
+              'import json,sys; print(json.load(sys.stdin).get("status",""))' \
+              2>/dev/null || true)
+            base=$(printf '%s' "$body" | python3 -c \
+              'import json,sys; print(json.load(sys.stdin)["merge_base_commit"]["sha"])' \
+              2>/dev/null || true)
+            echo "  $tag: ${status:-no answer}"
+            case "$status" in
+              identical|behind)
+                # The mirror has to agree with Gerrit about where the tag
+                # points, or its answer is about a different commit.
+                if [ "$base" != "$commit" ]; then
+                  echo "::warning::$tag is $commit on Gerrit and $base on the" \
+                       "mirror, skipping it"
+                  continue
+                fi
+                SOURCE_TAG="$tag"
+                SOURCE_COMMIT="$commit"
+                break
+                ;;
+            esac
+          done < <(head -12 tags.txt)
+
+          if [ -z "$SOURCE_TAG" ]; then
+            echo "::error::None of the 12 newest cp-26.04 tags is on" \
+                 "$RELEASE_BRANCH. Name a tag with the source_tag input."
+            exit 1
+          fi
+          echo "Newest tag on $RELEASE_BRANCH: $SOURCE_TAG ($SOURCE_COMMIT)"
+          echo "source_tag=$SOURCE_TAG" >> "$GITHUB_OUTPUT"
+          echo "source_commit=$SOURCE_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Check if release already has the desktop tarball
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.source_tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [ "$FORCE" = "true" ]; then
+            echo "Forced build, not looking at the existing release."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ASSETS=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name' 2>/dev/null || true)
+          echo "Existing assets on release $TAG:"
+          echo "$ASSETS"
+
+          if echo "$ASSETS" | grep -q '^collabora-office-.*-x86_64\.tar\.zst$'; then
+            echo "Release $TAG already has the desktop tarball, nothing to do."
+            echo "Run the workflow with force=true to rebuild it."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build the engine, the app and the payload
+    needs: resolve-tag
+    if: needs.resolve-tag.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    # 360 minutes is the hard limit for a job on a hosted runner. A job that
+    # runs into it is cancelled, and a cancelled job does not reach the ccache
+    # save step, so the attempt after it starts from a cold cache as well.
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    container:
+      image: archlinux:base-devel
+      # The pre-installed toolchains that have to go to make room for the build
+      # live on the runner host, not in this container.
+      volumes:
+        - /:/hostroot
+    env:
+      SOURCE_TAG: ${{ needs.resolve-tag.outputs.source_tag }}
+      SOURCE_COMMIT: ${{ needs.resolve-tag.outputs.source_commit }}
+      CCACHE_DIR: /github/home/.ccache
+      LANG: C.UTF-8
+
+    steps:
+      - name: Install git for the checkout
+        run: |
+          # base-devel carries no git, and the checkout falls back to a REST
+          # API download without it.
+          pacman -Sy --noconfirm archlinux-keyring git
+
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Set up the Arch build environment
+        uses: ./.github/actions/arch-build-env
+        with:
+          # ttf-liberation is not packaged, it is there so the smoke test has a
+          # font to render with.
+          extra-packages: >-
+            qt6-base qt6-webengine qt6-webchannel qt6-positioning
+            qt6-declarative qt6-websockets qt6-tools
+            nodejs npm github-cli ttf-liberation
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: /github/home/.ccache
+          key: ccache-monorepo-${{ env.SOURCE_TAG }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-monorepo-${{ env.SOURCE_TAG }}-
+            ccache-monorepo-cp-26.04-
+            ccache-monorepo-
+
+      - name: Configure ccache
+        run: |
+          ccache --max-size=5G
+          ccache --set-config=compression=true
+          ccache --set-config=compression_level=6
+          ccache -z
+
+      - name: Clone monorepo
+        run: |
+          # One clone for both halves: the engine is the engine/ subtree of the
+          # same tree the app is built from.
+          #
+          # The mirror serves it, because it sends the pack at around
+          # 11 MiB/s while Gerrit spends over a minute counting objects before
+          # it sends anything. Gerrit said which commit the tag is, and git is
+          # content addressed, so a matching HEAD means the same tree.
+          echo "Cloning $SOURCE_TAG ..."
+          if ! git clone --depth=1 --branch "$SOURCE_TAG" "$MIRROR_URL" online; then
+            echo "The mirror does not carry $SOURCE_TAG, cloning from Gerrit."
+            rm -rf online
+            git clone --depth=1 --branch "$SOURCE_TAG" "$MONOREPO_URL" online
+          fi
+          HEAD_COMMIT=$(git -C online rev-parse HEAD)
+          if [ "$HEAD_COMMIT" != "$SOURCE_COMMIT" ]; then
+            echo "::error::$SOURCE_TAG is $SOURCE_COMMIT on Gerrit," \
+                 "but the clone is at $HEAD_COMMIT"
+            exit 1
+          fi
+          echo "Clone is at $HEAD_COMMIT, which is what Gerrit reports."
+
+      - name: Download branding assets
+        run: |
+          # The branding tarball is published for some releases only, so it
+          # lags the source tag. The flatpak manifest in the source pins the
+          # version to use at this tag.
+          BRAND_URL=$(python3 -c "
+          import json, sys
+          d = json.load(open('online/qt/flatpak/com.collaboraoffice.Office.json'))
+          for m in d['modules']:
+              if m['name'] == 'collabora-office-branding':
+                  print(m['sources'][0]['url'])
+                  sys.exit(0)
+          sys.exit('no collabora-office-branding module in the flatpak manifest')
+          ")
+          echo "Branding URL: $BRAND_URL"
+          curl -fsSL "$BRAND_URL" -o brand.tar.gz
+          mkdir brand
+          tar xzf brand.tar.gz -C brand --strip-components=1
+
+      - name: Configure engine
+        working-directory: online/engine
+        run: |
+          export PATH="/usr/lib/ccache/bin:$PATH"
+          # The bundled fonts and dictionaries are left out of the payload,
+          # because the app reads system fonts through fontconfig and system
+          # hunspell dictionaries, so do not build them in the first place.
+          ./autogen.sh \
+            --with-distro=CPLinux-LOKit \
+            --without-package-format \
+            --with-system-nss \
+            --disable-symbols \
+            --disable-sal-log \
+            --disable-epm \
+            --disable-noto-font \
+            --without-fonts \
+            --without-myspell-dicts
+
+      - name: Build engine
+        working-directory: online/engine
+        run: |
+          export PATH="/usr/lib/ccache/bin:$PATH"
+          make -j"$(nproc)"
+
+      - name: Strip instdir
+        working-directory: online/engine
+        run: |
+          # The engine is built --disable-symbols, so this mostly finds nothing
+          # to remove. It stays for the third-party libraries under program/
+          # that come from their own build systems. The two sizes say how much
+          # it is worth: if they match, the step can go.
+          BEFORE=$(du -sm instdir | cut -f1)
+          find instdir/program -name '*.so' -exec strip --strip-debug {} +
+          find instdir/program -name '*.bin' -exec strip --strip-debug {} +
+          find instdir/program -type f -executable ! -name '*.so' \
+            -exec sh -c 'file "$1" | grep -q ELF && strip --strip-debug "$1"; true' _ {} \;
+          # gdb pretty-printers have no use in a release payload.
+          find instdir -name '*-gdb.py' -delete
+          AFTER=$(du -sm instdir | cut -f1)
+          echo "instdir: ${BEFORE} MiB before the strip, ${AFTER} MiB after"
+
+      - name: Configure online
+        working-directory: online
+        run: |
+          export PATH="/usr/lib/ccache/bin:$PATH"
+          ./autogen.sh
+          # --with-lo-builddir makes configure take poco (static), and its
+          # OpenSSL when enabled, from the engine workdir instead of the
+          # system. --with-lokit-path and --with-lo-path are given
+          # explicitly: --with-lo-path is the run-time install path baked
+          # into the binaries, it does not need to exist at build time.
+          ./configure \
+            --prefix=/usr \
+            --enable-qtapp \
+            --disable-ssl \
+            --disable-werror \
+            --disable-tests \
+            --with-lo-builddir="$PWD/engine" \
+            --with-lokit-path="$PWD/engine/include" \
+            --with-lo-path=/usr/lib/collabora-office
+          # A static poco is the whole reason the two halves share a tree, so
+          # stop here rather than ship an app linked against a system poco that
+          # Arch will move out from under it.
+          if ! grep -q 'using POCO built in the engine' config.log; then
+            echo "::error::configure did not pick up the poco built in the engine"
+            exit 1
+          fi
+
+      - name: Build online
+        working-directory: online
+        run: |
+          export PATH="/usr/lib/ccache/bin:$PATH"
+          make -j"$(nproc)"
+
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
+
+      - name: Assemble payload
+        working-directory: online
+        run: |
+          STAGING="$GITHUB_WORKSPACE/staging"
+          make DESTDIR="$STAGING" install
+          # An --enable-qtapp build installs into usr/bin and usr/share only,
+          # so the directory the engine runtime goes in has to be made here.
+          install -d "$STAGING/usr/lib/collabora-office"
+          cp -a engine/instdir/. "$STAGING/usr/lib/collabora-office/"
+          cp -a "$GITHUB_WORKSPACE"/brand/online-theme \
+            "$STAGING/usr/lib/collabora-office/share/theme_definitions/online/"
+          cp -a "$GITHUB_WORKSPACE"/brand/branding* \
+            "$GITHUB_WORKSPACE"/brand/images \
+            "$GITHUB_WORKSPACE"/brand/welcome \
+            "$STAGING/usr/share/coolwsd/browser/dist/"
+          # The engine is configured to build neither, and the payload
+          # guarantees it either way: the app reads system fonts through
+          # fontconfig and system hunspell dictionaries.
+          rm -rf "$STAGING/usr/lib/collabora-office/share/extensions"/dict-*
+          rm -rf "$STAGING/usr/lib/collabora-office/share/fonts"
+          strip --strip-debug "$STAGING/usr/bin/coda-qt"
+          install -Dm644 COPYING \
+            "$STAGING/usr/share/licenses/collabora-office/LICENSE"
+          du -sh "$STAGING"
+
+      - name: Check the payload
+        run: |
+          STAGING="$GITHUB_WORKSPACE/staging"
+          PROGRAM="$STAGING/usr/lib/collabora-office/program"
+
+          # Every soname the payload carries itself, by file name. Symbolic
+          # links count, which is what most sonames are.
+          find "$STAGING" -printf '%f\n' | sort -u > shipped.txt
+
+          # The libraries the payload loads from outside itself, for the AUR
+          # package's depends list.
+          find "$STAGING/usr/bin" "$STAGING/usr/lib" -type f \
+            -exec readelf -d {} + 2>/dev/null \
+            | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' | sort -u > needed-all.txt
+          comm -23 needed-all.txt shipped.txt > system-libraries.txt
+          echo "Libraries taken from the system:"
+          cat system-libraries.txt
+
+          # Everything on that list is installed here, because the build
+          # environment covers what the package depends on. So anything the
+          # loader cannot find, and that the payload does not carry either, is
+          # a library nothing will provide on a user's machine.
+          find "$STAGING/usr/bin" "$STAGING/usr/lib" \
+            -type f \( -name '*.so' -o -name '*.so.*' -o -perm -u+x \) \
+            -exec ldd {} + 2>/dev/null \
+            | sed -n 's/^[[:space:]]*\(.*\) => not found$/\1/p' \
+            | sort -u > not-found.txt
+          comm -23 not-found.txt shipped.txt > unprovided.txt
+          if [ -s unprovided.txt ]; then
+            cat unprovided.txt
+            echo "::error::the payload needs libraries that nothing provides"
+            exit 1
+          fi
+          # A library the payload ships but a consumer cannot reach through its
+          # own runpath is reached through the merged library, which loads it by
+          # soname first. libcairo-lo keeps the fontconfig build directory in
+          # its runpath and lands here.
+          if [ -s not-found.txt ]; then
+            echo "::notice::payload libraries reached by soname alone:"
+            cat not-found.txt
+          fi
+
+          # The engine has to start and produce a document. PDF export is the
+          # part worth exercising, because the engine is built --with-system-nss
+          # and the tree carries a check that refuses system nss for the server
+          # build on the grounds that it breaks PDF export in a jail. The
+          # desktop app runs no jail, and this is what says so.
+          export HOME="$RUNNER_TEMP/smoke"
+          export SAL_USE_VCLPLUGIN=svp
+          PROFILE="-env:UserInstallation=file://$HOME/profile"
+          mkdir -p "$HOME/out"
+          printf 'Collabora Office %s\n' "$SOURCE_TAG" > "$HOME/smoke.txt"
+          # soffice, not soffice.bin: the engine asks for a restart on the
+          # first run of a fresh profile, and the wrapper is what carries that
+          # out. Called directly, soffice.bin just exits 81 and converts
+          # nothing.
+          "$PROGRAM/soffice" --headless "$PROFILE" --version
+          "$PROGRAM/soffice" --headless --norestore "$PROFILE" \
+            --convert-to pdf --outdir "$HOME/out" "$HOME/smoke.txt"
+          if [ ! -s "$HOME/out/smoke.pdf" ]; then
+            echo "::error::converting a document to PDF produced nothing"
+            exit 1
+          fi
+          echo "PDF export works:"
+          ls -l "$HOME/out/smoke.pdf"
+
+      - name: Package desktop tarball
+        run: |
+          TARBALL="collabora-office-${SOURCE_TAG}-x86_64.tar.zst"
+          tar -c -I 'zstd -19 -T0' -f "$TARBALL" -C staging usr
+          ls -lh "$TARBALL"
+          sha256sum "$TARBALL" | tee "${TARBALL}.sha256"
+          echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
+          echo "DESKTOP_SHA256=$(cut -d' ' -f1 < "${TARBALL}.sha256")" >> "$GITHUB_ENV"
+
+      - name: Upload desktop tarball
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Create the release here, on the first run of a tag.
+          gh release view "$SOURCE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 || \
+            gh release create "$SOURCE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Collabora Office $SOURCE_TAG" --notes "Build in progress."
+          gh release upload "$SOURCE_TAG" \
+            "$TARBALL" "${TARBALL}.sha256" system-libraries.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Update release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > notes.md <<EOF
+          ## Collabora Office ${SOURCE_TAG}
+
+          Pre-built desktop package payload, built from one cp-26.04 monorepo
+          tree on Arch Linux.
+
+          Source branch: ${RELEASE_BRANCH}
+          Source tag: ${SOURCE_TAG}
+          Source commit: ${SOURCE_COMMIT}
+
+          ### Assets
+
+          - ${TARBALL} - full desktop payload: the Qt app, the engine runtime
+            and the Collabora Office branding as one usr/ tree. The
+            collabora-office AUR package unpacks this tarball.
+          - system-libraries.txt - the libraries the payload loads from the
+            system, to check the AUR package's depends list against.
+
+          ### For the PKGBUILD
+
+              sha256sums=('${DESKTOP_SHA256}')
+          EOF
+          gh release edit "$SOURCE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "Collabora Office $SOURCE_TAG" --notes-file notes.md

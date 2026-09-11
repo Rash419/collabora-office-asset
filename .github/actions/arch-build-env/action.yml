@@ -1,0 +1,65 @@
+name: Arch build environment
+description: >
+  Free space on the runner host and install the Arch packages the engine and
+  online builds need.
+
+inputs:
+  extra-packages:
+    description: 'Extra pacman packages, separated by spaces.'
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Free space on the runner host
+      shell: bash
+      run: |
+        # The job runs in a container, but the container writes to the host's
+        # disk, so the pre-installed toolchains on the host are what stands
+        # between us and a full disk. The job mounts the host root at
+        # /hostroot, which is why these paths can be removed from in here.
+        # /hostroot/var/lib/docker holds this very container, so it is left
+        # alone.
+        if [ ! -d /hostroot/opt/hostedtoolcache ] && [ ! -d /hostroot/usr/share/dotnet ]; then
+          echo "::error::/hostroot is not the runner host, so there is no way" \
+               "to free the space the build needs. Check the job's volume mount."
+          exit 1
+        fi
+        echo "Free space before the cleanup:"
+        df -h / /__w
+        for dir in \
+          usr/share/dotnet \
+          usr/share/swift \
+          usr/share/miniconda \
+          usr/local/lib/android \
+          usr/local/share/boost \
+          usr/local/share/powershell \
+          usr/local/.ghcup \
+          usr/lib/jvm \
+          opt/hostedtoolcache \
+          opt/ghc
+        do
+          rm -rf "/hostroot/$dir"
+        done
+        rm -rf /hostroot/usr/local/julia*
+        echo "Free space after the cleanup:"
+        df -h / /__w
+
+    - name: Install build dependencies
+      shell: bash
+      env:
+        EXTRA_PACKAGES: ${{ inputs.extra-packages }}
+      run: |
+        # One full upgrade, then one install, so the system is never left half
+        # upgraded. The caller has already refreshed the package databases and
+        # the keyring to get git in for the checkout.
+        pacman -Su --noconfirm
+        # shellcheck disable=SC2086
+        pacman -S --noconfirm --needed \
+          base-devel git autoconf automake libtool pkgconf ccache cmake nasm \
+          gperf bison flex zip unzip wget curl gettext krb5 file \
+          python python-lxml python-polib rsync cppunit \
+          cups fontconfig libcap pam libpng nss nspr zstd zlib expat \
+          util-linux-libs libxslt libxml2 libxrandr libx11 libxext libxrender \
+          $EXTRA_PACKAGES
