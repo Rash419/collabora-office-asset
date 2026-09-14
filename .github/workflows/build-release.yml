@@ -302,10 +302,12 @@ jobs:
           # that come from their own build systems. The two sizes say how much
           # it is worth: if they match, the step can go.
           BEFORE=$(du -sm instdir | cut -f1)
-          find instdir/program -name '*.so' -exec strip --strip-debug {} +
-          find instdir/program -name '*.bin' -exec strip --strip-debug {} +
-          find instdir/program -type f -executable ! -name '*.so' \
-            -exec sh -c 'file "$1" | grep -q ELF && strip --strip-debug "$1"; true' _ {} \;
+          # Only the real binaries. A merged-library build leaves a 21-byte
+          # text file reading "invalid - merged lib" in place of every library
+          # folded into libmergedlo.so, and that is most of program/*.so.
+          find instdir/program -type f \
+            \( -name '*.so' -o -name '*.bin' -o -perm -u+x \) \
+            -exec sh -c 'file -b "$1" | grep -q "^ELF" && strip --strip-debug "$1"; true' _ {} \;
           # gdb pretty-printers have no use in a release payload.
           find instdir -name '*-gdb.py' -delete
           AFTER=$(du -sm instdir | cut -f1)
