@@ -38,8 +38,8 @@ Two jobs:
    release for that tag already has the desktop tarball.
 2. **build** (an `archlinux:base-devel` container on an `ubuntu-24.04`
    runner) clones the monorepo at the tag, builds `engine/` with the
-   `CPLinux-LOKit` distro config, strips the engine binaries, configures the
-   online/Qt side against the engine build tree (`--with-lo-builddir`),
+   `CPLinux-LOKit` distro config, configures the online/Qt side against
+   the engine build tree (`--with-lo-builddir`),
    builds it, installs it into a staging tree, adds the engine runtime and
    the branding, checks the result and uploads the desktop tarball.
 

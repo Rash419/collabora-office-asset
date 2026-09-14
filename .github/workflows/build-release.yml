@@ -294,25 +294,6 @@ jobs:
           export PATH="/usr/lib/ccache/bin:$PATH"
           make -j"$(nproc)"
 
-      - name: Strip instdir
-        working-directory: online/engine
-        run: |
-          # The engine is built --disable-symbols, so this mostly finds nothing
-          # to remove. It stays for the third-party libraries under program/
-          # that come from their own build systems. The two sizes say how much
-          # it is worth: if they match, the step can go.
-          BEFORE=$(du -sm instdir | cut -f1)
-          # Only the real binaries. A merged-library build leaves a 21-byte
-          # text file reading "invalid - merged lib" in place of every library
-          # folded into libmergedlo.so, and that is most of program/*.so.
-          find instdir/program -type f \
-            \( -name '*.so' -o -name '*.bin' -o -perm -u+x \) \
-            -exec sh -c 'file -b "$1" | grep -q "^ELF" && strip --strip-debug "$1"; true' _ {} \;
-          # gdb pretty-printers have no use in a release payload.
-          find instdir -name '*-gdb.py' -delete
-          AFTER=$(du -sm instdir | cut -f1)
-          echo "instdir: ${BEFORE} MiB before the strip, ${AFTER} MiB after"
-
       - name: Configure online
         working-directory: online
         run: |
