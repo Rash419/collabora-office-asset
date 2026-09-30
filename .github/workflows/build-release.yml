@@ -277,8 +277,13 @@ jobs:
           # The bundled fonts and dictionaries are left out of the payload,
           # because the app reads system fonts through fontconfig and system
           # hunspell dictionaries, so do not build them in the first place.
+          # The engine draws in BGRA, the order of the system cairo. Qt
+          # WebEngine loads the system cairo through ffmpeg and librsvg before
+          # the engine, so the engine's cairo calls end up in that library and
+          # not in the bundled one.
           ./autogen.sh \
             --with-distro=CPLinux-LOKit \
+            --disable-cairo-rgba \
             --without-package-format \
             --with-system-nss \
             --disable-symbols \
