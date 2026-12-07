@@ -251,25 +251,6 @@ jobs:
           fi
           echo "Clone is at $HEAD_COMMIT, which is what Gerrit reports."
 
-      - name: Download branding assets
-        run: |
-          # The branding tarball is published for some releases only, so it
-          # lags the source tag. The flatpak manifest in the source pins the
-          # version to use at this tag.
-          BRAND_URL=$(python3 -c "
-          import json, sys
-          d = json.load(open('online/qt/flatpak/com.collaboraoffice.Office.json'))
-          for m in d['modules']:
-              if m['name'] == 'collabora-office-branding':
-                  print(m['sources'][0]['url'])
-                  sys.exit(0)
-          sys.exit('no collabora-office-branding module in the flatpak manifest')
-          ")
-          echo "Branding URL: $BRAND_URL"
-          curl -fsSL "$BRAND_URL" -o brand.tar.gz
-          mkdir brand
-          tar xzf brand.tar.gz -C brand --strip-components=1
-
       - name: Configure engine
         working-directory: online/engine
         run: |
@@ -309,9 +290,13 @@ jobs:
           # system. --with-lokit-path and --with-lo-path are given
           # explicitly: --with-lo-path is the run-time install path baked
           # into the binaries, it does not need to exist at build time.
+          # --disable-server builds the browser bundle and the qt app only, as
+          # the flatpak does. A release build without the server applies the
+          # Collabora Office theme from browser/branding by itself.
           ./configure \
             --prefix=/usr \
             --enable-qtapp \
+            --disable-server \
             --disable-ssl \
             --disable-werror \
             --disable-tests \
@@ -345,12 +330,6 @@ jobs:
           # so the directory the engine runtime goes in has to be made here.
           install -d "$STAGING/usr/lib/collabora-office"
           cp -a engine/instdir/. "$STAGING/usr/lib/collabora-office/"
-          cp -a "$GITHUB_WORKSPACE"/brand/online-theme \
-            "$STAGING/usr/lib/collabora-office/share/theme_definitions/online/"
-          cp -a "$GITHUB_WORKSPACE"/brand/branding* \
-            "$GITHUB_WORKSPACE"/brand/images \
-            "$GITHUB_WORKSPACE"/brand/welcome \
-            "$STAGING/usr/share/coolwsd/browser/dist/"
           # The engine is configured to build neither, and the payload
           # guarantees it either way: the app reads system fonts through
           # fontconfig and system hunspell dictionaries.
@@ -365,6 +344,22 @@ jobs:
         run: |
           STAGING="$GITHUB_WORKSPACE/staging"
           PROGRAM="$STAGING/usr/lib/collabora-office/program"
+
+          # The Collabora Office theme and the welcome slideshow come from the
+          # tree. A configure that applied no theme still builds, so look for
+          # what each one installs.
+          DIST="$STAGING/usr/share/coolwsd/browser/dist"
+          for f in \
+            "$DIST/branding.css" \
+            "$DIST/branding.js" \
+            "$DIST/welcome/welcome-slideshow.odp" \
+            "$STAGING/usr/lib/collabora-office/share/theme_definitions/collabora/definition.xml"
+          do
+            if [ ! -s "$f" ]; then
+              echo "::error::the payload has no ${f#"$STAGING"/}"
+              exit 1
+            fi
+          done
 
           # Every soname the payload carries itself, by file name. Symbolic
           # links count, which is what most sonames are.

@@ -40,8 +40,8 @@ Two jobs:
    runner) clones the monorepo at the tag, builds `engine/` with the
    `CPLinux-LOKit` distro config, configures the online/Qt side against
    the engine build tree (`--with-lo-builddir`),
-   builds it, installs it into a staging tree, adds the engine runtime and
-   the branding, checks the result and uploads the desktop tarball.
+   builds it, installs it into a staging tree, adds the engine runtime,
+   checks the result and uploads the desktop tarball.
 
 Ubuntu is only the machine GitHub hands out; there is no Arch runner. Every
 step runs inside the Arch container, so the Qt and nss sonames the app links
@@ -87,9 +87,18 @@ most of them internally, which is what keeps `system-libraries.txt` short.
 
 ### Branding
 
-The branding tarball version is read from
-`qt/flatpak/com.collaboraoffice.Office.json` at the built tag, the same pin
-the flatpak build uses.
+The branding comes from the monorepo tree, from cp-26.04.6-1 on. The online
+side is configured with `--disable-server`, as the flatpak build is, and a
+release build without the server applies the Collabora Office theme from
+`browser/branding` by itself. The welcome slideshow comes from
+`browser/welcome-slideshow`, and the engine installs its own widget theme as
+`share/theme_definitions/collabora`. The payload check fails the build if
+any of these is missing.
+
+Older tags took the branding from the `collabora-office-brand` tarball
+pinned in `qt/flatpak/com.collaboraoffice.Office.json`. This workflow does
+not download it any more, so a build of one of those tags stops at the
+payload check.
 
 ## Triggering a build
 
@@ -151,9 +160,11 @@ Overrides applied by the workflow:
 
 ## What the build checks before publishing
 
-The build job runs three checks on the staging tree, so a payload that cannot
+The build job runs four checks on the staging tree, so a payload that cannot
 work does not reach the AUR:
 
+- The payload carries the Collabora Office theme, the welcome slideshow and
+  the engine's widget theme.
 - Every library the payload needs is either inside the payload or installed
   on the build host, which covers what the package depends on. Anything else
   fails the build.
