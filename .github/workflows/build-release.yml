@@ -335,7 +335,19 @@ jobs:
           # fontconfig and system hunspell dictionaries.
           rm -rf "$STAGING/usr/lib/collabora-office/share/extensions"/dict-*
           rm -rf "$STAGING/usr/lib/collabora-office/share/fonts"
-          strip --strip-debug "$STAGING/usr/bin/coda-qt"
+          # The engine's own code is built without symbols, but the app and
+          # the externals built by their own build systems keep a symbol table,
+          # and libxslt keeps its debug info. --strip-unneeded removes both and
+          # keeps the dynamic symbols the loader needs, as makepkg does for a
+          # shared library. The test on the ELF header skips the small text
+          # files a merged-library build leaves in place of the libraries it
+          # folds into libmergedlo.so.
+          find "$STAGING/usr" -type f -exec sh -c '
+            for f; do
+              if file -b "$f" | grep -q "^ELF"; then
+                strip --strip-unneeded "$f" || exit 1
+              fi
+            done' _ {} +
           install -Dm644 COPYING \
             "$STAGING/usr/share/licenses/collabora-office/LICENSE"
           du -sh "$STAGING"

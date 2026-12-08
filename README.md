@@ -41,7 +41,7 @@ Two jobs:
    `CPLinux-LOKit` distro config, configures the online/Qt side against
    the engine build tree (`--with-lo-builddir`),
    builds it, installs it into a staging tree, adds the engine runtime,
-   checks the result and uploads the desktop tarball.
+   strips the binaries, checks the result and uploads the desktop tarball.
 
 Ubuntu is only the machine GitHub hands out; there is no Arch runner. Every
 step runs inside the Arch container, so the Qt and nss sonames the app links
