@@ -335,6 +335,13 @@ jobs:
           # fontconfig and system hunspell dictionaries.
           rm -rf "$STAGING/usr/lib/collabora-office/share/extensions"/dict-*
           rm -rf "$STAGING/usr/lib/collabora-office/share/fonts"
+          # pip and setuptools install and build Python packages. Python macros
+          # run with the standard library and the uno bridge alone. The
+          # *-gdb.py files are pretty-printers that only gdb loads.
+          for dir in pip setuptools pkg_resources _distutils_hack; do
+            rm -rf "$STAGING/usr/lib/collabora-office/program"/python-core-*/lib/"$dir"
+          done
+          find "$STAGING" -name '*-gdb.py' -delete
           # The engine's own code is built without symbols, but the app and
           # the externals built by their own build systems keep a symbol table,
           # and libxslt keeps its debug info. --strip-unneeded removes both and
